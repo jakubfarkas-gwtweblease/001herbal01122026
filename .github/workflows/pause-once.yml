@@ -1,0 +1,30 @@
+name: Apply scanner state once
+on:
+  push:
+    branches: [pause-20261227]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  manage:
+    if: github.repository == 'jakubfarkas-gwtweblease/001herbal01122026' && github.event.created == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Apply requested change
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          for id in 52098538481; do
+            status() { gh api "repos/$repo/actions/runs/$id" --jq .status; }
+            if [ "$(status)" != completed ]; then
+              gh run cancel "$id" --repo "$repo" || test "$(status)" = completed
+              for i in {1..18}; do
+                sleep 3
+                if [ "$(status)" = completed ]; then break; fi
+              done
+              test "$(status)" = completed
+            fi
+          done
