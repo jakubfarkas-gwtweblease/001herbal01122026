@@ -1,23 +1,37 @@
 name: Run
 on:
-  workflow_dispatch:
-permissions:
-  contents: write
+  workflow_dispatch: {}
 concurrency:
   group: scanner
   cancel-in-progress: false
+
+permissions:
+  contents: write
+
 jobs:
-  run:
+  scan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 255
+    timeout-minutes: 325
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
         with:
-          python-version: '3.12'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python scan.py
+      - name: Check selection and duplicate protection
+        run: python -m unittest -q
+      - name: Verify storage and Telegram configuration
         env:
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python -u preflight.py
+      - name: Watch new free listings
+        env:
           GH_TOKEN: ${{ github.token }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python -u scan.py --live
