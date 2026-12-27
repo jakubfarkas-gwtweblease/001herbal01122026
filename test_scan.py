@@ -235,7 +235,7 @@ class DeliveryChecks(unittest.TestCase):
     def test_generic_title_and_cache(self):
         data = Mock()
         data.listings.return_value = {"41":CARD}
-        data.detail.return_value = ("Za odvoz","Darujem starý iPhone s obalom a bicykel s pumpou")
+        data.detail.return_value = ("Za odvoz","Posuniem nové LEGO a vláčik s koľajnicami")
         scanner = Scanner(data,self.bot())
         scanner.scan(lambda:MOMENT)
         scanner.scan(lambda:MOMENT)
@@ -244,21 +244,41 @@ class DeliveryChecks(unittest.TestCase):
         self.assertEqual(self.tg.post.call_count,1)
         self.assertIn("Nájdené 13:35:46",self.tg.post.call_args.kwargs["json"]["text"])
         self.assertIn(CARD.url,self.tg.post.call_args.kwargs["json"]["text"])
+        self.assertIn("DARUJEM BA · LEGO",self.tg.post.call_args.kwargs["json"]["text"])
 
     @patch("delivery.time.sleep")
     def test_overlapping_scanners_cannot_post_twice(self,sleep):
         data = Mock()
         data.listings.return_value = {"41":CARD}
-        data.detail.return_value = ("Za odvoz","Darujem starý iPhone s obalom a bicykel s pumpou")
+        data.detail.return_value = ("Za odvoz","Posuniem nové LEGO a vláčik s koľajnicami")
         first, stale = Scanner(data,self.bot()), Scanner(data,self.bot())
         first.scan(lambda:MOMENT)
         stale.scan(lambda:MOMENT)
         self.tg.post.assert_called_once()
 
+    @patch("scan.time.monotonic")
+    def test_temporary_detail_error_and_recovery(self, ticks):
+        data = Mock()
+        data.listings.return_value = {"41": CARD}
+        data.detail.side_effect = [SourceError("simulated failure"), ("Darujem", "LEGO BRIO")]
+        scanner = Scanner(data, self.bot())
+        ticks.return_value = 10
+        result = scanner.scan(lambda: MOMENT)
+        self.assertEqual((result["failed"], result["pending"]), (1, 1))
+        ticks.return_value = 35
+        self.assertEqual(scanner.scan(lambda: MOMENT)["pending"], 1)
+        self.tg.post.assert_not_called()
+        ticks.return_value = 60
+        result = scanner.scan(lambda: MOMENT)
+        self.assertEqual((result["pending"],result["sent"]), (0,1))
+        ticks.return_value = 85
+        self.assertEqual(scanner.scan(lambda: MOMENT)["sent"], 0)
+        self.tg.post.assert_called_once()
+
     def test_unrelated_cached_then_edited(self):
         data = Mock()
         data.listings.return_value = {"41":CARD}
-        data.detail.side_effect = [("Veci","IKEA"),("Veci","iPhone")]
+        data.detail.side_effect = [("Veci","IKEA"),("Veci","Garmin")]
         scanner = Scanner(data,self.bot())
         for i in range(2):
             scanner.scan(lambda:MOMENT)

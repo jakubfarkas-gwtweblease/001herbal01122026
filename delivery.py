@@ -30,7 +30,7 @@ class StorageFailure(Exception):
 
 
 class Ledger:
-    def __init__(self, http, repo, token, branch="main"):
+    def __init__(self, http, repo, token, branch="delivery"):
         self.url = "https://api.github.com/repos/" + repo + "/contents/receipts.json"
         self.http = http
         self.branch = branch
@@ -148,6 +148,8 @@ class Delivery:
         return cls(ledger, requests.Session(), token, chats)
 
     def start(self, initial_ids):
+        if self.ledger.data["ready"]:
+            return
         keys = [receipt(chat, ad_id) for chat in self.chats for ad_id in initial_ids]
         if self.ledger.start(keys):
             LOG.info("Initialized once: %d existing listings muted",len(initial_ids))

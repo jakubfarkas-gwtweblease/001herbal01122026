@@ -54,12 +54,13 @@ class Scanner:
             return dict(total=0, checked=0, hits=0, sent=0, failed=0, pending=0)
         if self.delivery:
             self.delivery.start(cards)
-        fresh, old = [], []
+        fresh, old, deferred = [], [], 0
         for key, card in cards.items():
             if self.delivery and self.delivery.done(key):
                 continue
             self.first.setdefault(key,found)
             if self.held.get(key,0) > started:
+                deferred += 1
                 continue
             last = self.cache.get(key)
             if last is None or last[0] != card.signature:
@@ -90,11 +91,12 @@ class Scanner:
                     body = message(card,*pair,kind,self.first[key])
                     sent += self.delivery.deliver(key,body,lambda: clock().date() == today)
                     if not self.delivery.done(key):
+                        deferred += 1
                         self.held[key] = time.monotonic()+INTERVAL
                         continue
             self.cache[key] = card.signature,time.monotonic()
         return dict(total=len(cards), checked=checked, hits=hits, sent=sent, failed=failed,
-                    pending=max(0,len(fresh)-checked))
+                    pending=deferred + max(0,len(fresh)-checked))
 
 
 def main():
