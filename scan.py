@@ -1,235 +1,158 @@
-import base64
+"""Darujem BA. Run with --probe for read-only diagnostics. Sending requires --live."""
+import argparse
 import datetime as dt
-import json
 import logging
-import os
-import random
-import re
 import time
-import unicodedata
-from urllib.parse import urljoin, urlparse
-from zoneinfo import ZoneInfo
 
-import requests
-from bs4 import BeautifulSoup
+from delivery import Delivery, StorageFailure
+from vyber import select as matches
+from source import Source, SourceError, now
 
-WORDS = [
-    'vianocny', 'vianoc', 'vianocne', 'novorocne', 'ozdoby', 'kacer',
-    'donald', 'mickey', 'micky', 'ducktales', 'disney', 'egmont', 'simpson',
-    'komiks', 'komix', 'gigant', 'boby', 'bobi', 'sanky', 'sane', 'stromcek',
-    'strom', 'vianocny strom', 'vanocni strom', 'umely strom',
-    'umelohmotny strom', 'plastovy strom', 'lego', 'stavebnica',
-    'stavebnice', 'duplo', 'ninjago', 'casopis', 'kacer donald', 'ikea',
-    'vanocni', 'vanoce', 'svetielka', 'betlehem', 'girlanda',
-]
-TZ = ZoneInfo('Europe/Bratislava')
-RUNTIME = 3 * 3600 + 55 * 60
-BASE = 'https://www.bazos.sk'
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+LOG = logging.getLogger("scan")
+INTERVAL = 25
+REFRESH = 1800
 
 
-def norm(text):
-    return ''.join(c for c in unicodedata.normalize('NFKD', text.lower())
-                   if not unicodedata.combining(c))
+def message(card, title, description, label, found):
+    header = f"🎁 DARUJEM BA · {label} · ZADARMO\n\n{title[:240]}\n\n"
+    footer = f"\n\n{card.location[:100]}\n🕒 Nájdené {found:%H:%M:%S}\n{card.url}"
+    # Telegram counts UTF-16 units. Always keep the link in the same alert.
+    size = 4096 - len((header+footer).encode("utf-16-le"))//2
+    raw = description.encode("utf-16-le")
+    if len(raw) > size*2:
+        description = raw[:max(0,size-1)*2].decode("utf-16-le", errors="ignore") + "…"
+    return header + description + footer
 
 
-def free(text):
-    text = norm(text).strip()
-    return (not text or any(w in text for w in ('zadarmo', 'zdarma', 'darujem', 'za odvoz'))
-            or bool(re.fullmatch(r'0+(?:[.,]0+)?\s*(?:eur|€)?', text)))
+def duration(start):
+    # External dispatch at local 00/04/08/12/16/20. Serialize jobs at the
+    # workflow level. A mid-cycle deployment hands over at the next boundary.
+    following = start.replace(minute=0,second=0,microsecond=0) + dt.timedelta(hours=4-start.hour%4)
+    return int(following.timestamp() - start.timestamp()) + 90
 
 
-def date(text):
-    m = re.search(r'(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})', text)
-    if not m:
-        return None
-    try:
-        return dt.date(int(m[3]), int(m[2]), int(m[1]))
-    except ValueError:
-        return None
+class Scanner:
+    def __init__(self, source, delivery=None):
+        self.source = source
+        self.delivery = delivery
+        self.cache = {}
+        self.first = {}
+        self.held = {}
+        self.day = None
 
-
-def allowed_url(url):
-    p = urlparse(url)
-    return p.scheme == 'https' and (p.hostname == 'bazos.sk' or (p.hostname or '').endswith('.bazos.sk'))
-
-
-class State:
-    def __init__(self):
-        self.api = requests.Session()
-        self.api.headers.update({'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
-                                 'Accept': 'application/vnd.github+json',
-                                 'X-GitHub-Api-Version': '2022-11-28'})
-        self.url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/contents/state.json'
-        r = self.api.get(self.url, params={'ref': 'main'}, timeout=20)
-        r.raise_for_status()
-        body = r.json()
-        self.sha = body['sha']
-        self.data = json.loads(base64.b64decode(body['content']))
-        if not isinstance(self.data.get('sent'), dict) or not isinstance(self.data.get('pending'), dict):
-            raise ValueError('Invalid state')
-
-    def save(self):
-        content = base64.b64encode(json.dumps(self.data, ensure_ascii=False).encode()).decode()
-        # A retry checks the remote contents first, including ambiguous PUT timeouts.
-        for attempt in range(3):
-            try:
-                current = self.api.get(self.url, params={'ref': 'main'}, timeout=20)
-                current.raise_for_status()
-                body = current.json()
-                if json.loads(base64.b64decode(body['content'])) == self.data:
-                    self.sha = body['sha']
-                    return
-                if body['sha'] != self.sha:
-                    raise RuntimeError('State changed externally; stopping to protect delivery history')
-                r = self.api.put(self.url, json={'message': 'Update state', 'branch': 'main',
-                                    'sha': self.sha, 'content': content}, timeout=20)
-                r.raise_for_status()
-                self.sha = r.json()['content']['sha']
-                return
-            except requests.RequestException:
-                if attempt == 2:
-                    raise RuntimeError('State persistence failed') from None
-                time.sleep(3 * (attempt + 1))
-
-
-def html(session, url, params=None):
-    if not allowed_url(url):
-        raise ValueError('Invalid listing URL')
-    for attempt in range(3):
-        try:
-            r = session.get(url, params=params, timeout=15)
-            r.raise_for_status()
-            r.encoding = 'utf-8'
-            soup = BeautifulSoup(r.text, 'html.parser')
-            if not soup.title or 'bazo' not in norm(soup.title.get_text()):
-                raise ValueError('Unexpected page')
-            return soup
-        except (requests.RequestException, ValueError):
-            if attempt == 2:
-                raise RuntimeError('Page unavailable') from None
-            time.sleep((3, 8)[attempt])
-
-
-def messages(title, description, price, posted, found, link, location):
-    text = (f'BAZOŠ vianočný 🎄🎄🎅🏿💵💦\n\nNázov\n{title}\n\n'
-            f'Celý popis inzerátu\n{description}\n\nCena\n{price}\n\n'
-            f'Dátum pridania\n{posted:%d.%m.%Y}\n\nČas a dátum nájdenia\n'
-            f'{found:%H:%M:%S} {found.day}.{found.month}.{found.year}\n\n'
-            + (f'Lokalita\n{location}\n\n' if location else '') + f'Link\n{link}')
-    # 1,800 code points also fit Telegram's limit with supplementary Unicode.
-    return [text[i:i + 1800] for i in range(0, len(text), 1800)]
-
-
-def deliver(session, state, ad_id):
-    item = state.data['pending'][ad_id]
-    if date(item['posted']) != dt.datetime.now(TZ).date():
-        del state.data['pending'][ad_id]
-        state.save()
-        return
-    for index in range(item['next'], len(item['parts'])):
-        try:
-            r = session.post('https://api.telegram.org/bot' + os.environ['TELEGRAM_TOKEN'] + '/sendMessage',
-                             json={'chat_id': os.environ['CHAT_ID'], 'text': item['parts'][index]}, timeout=20)
-            if r.status_code == 429:
-                time.sleep(min(r.json().get('parameters', {}).get('retry_after', 30), 60))
-                return
-            if r.status_code != 200 or not r.json().get('ok'):
-                logging.warning('Delivery unavailable (HTTP %s)', r.status_code)
-                return
-        except (requests.RequestException, ValueError):
-            logging.warning('Delivery unavailable')
-            return
-        item['next'] = index + 1
-        state.save()
-        time.sleep(1)
-    state.data['sent'][ad_id] = item['posted']
-    del state.data['pending'][ad_id]
-    state.save()
-    logging.info('Delivered listing %s', ad_id)
-
-
-def scan(session, state, deadline):
-    success = 0
-    for word in WORDS:
-        if time.monotonic() >= deadline:
-            break
-        try:
-            soup = html(session, BASE + '/search.php', {'hledat': word, 'rubriky': 'www',
-                        'hlokalita': '81105', 'humkreis': '15', 'cenaod': '0', 'cenado': '0'})
-            success += 1
-        except RuntimeError:
-            logging.warning('Search unavailable: %s', word)
-            time.sleep(min(30, max(0, deadline - time.monotonic())))
-            continue
-        for ad in soup.select('.inzeraty'):
-            if time.monotonic() >= deadline:
+    def scan(self, clock=now):
+        started = time.monotonic()
+        today = clock().date()
+        if self.day != today:
+            self.cache.clear()
+            self.first.clear()
+            self.held.clear()
+            self.day = today
+        cards = self.source.listings(today)
+        found = clock()
+        if found.date() != today:
+            return dict(total=0, checked=0, hits=0, sent=0, failed=0, pending=0)
+        if self.delivery:
+            self.delivery.start(cards)
+        fresh, old, deferred = [], [], 0
+        for key, card in cards.items():
+            if self.delivery and self.delivery.done(key):
+                continue
+            self.first.setdefault(key,found)
+            if self.held.get(key,0) > started:
+                deferred += 1
+                continue
+            last = self.cache.get(key)
+            if last is None or last[0] != card.signature:
+                fresh.append(card)
+            elif started - last[1] >= REFRESH:
+                old.append(card)
+        checked = hits = sent = failed = 0
+        # The newest cards are first. A detail outage cannot permanently hide
+        # an ad or use the entire next interval for re-reading old listings.
+        selected = fresh[:10] if fresh else old[:1]
+        for card in selected:
+            if time.monotonic() - started > INTERVAL - 4 or clock().date() != today:
                 break
-            a = ad.select_one('h2 a')
-            if not a:
-                continue
-            link = urljoin(BASE, a.get('href', ''))
-            m = re.search(r'/inzerat/(\d+)/', link)
-            if not m or not allowed_url(link):
-                continue
-            ad_id = m[1]
-            if ad_id in state.data['sent'] or ad_id in state.data['pending']:
-                continue
-            p = ad.select_one('.inzeratycena')
-            price = p.get_text(' ', strip=True) if p else ''
-            if not free(price):
-                continue
-            d = ad.select_one('.velikost10')
-            posted = date(d.get_text(' ', strip=True) if d else '')
-            if posted != dt.datetime.now(TZ).date():
-                continue
-            found = dt.datetime.now(TZ)
+            key = card.id
             try:
-                detail = html(session, link)
-            except RuntimeError:
+                pair = self.source.detail(card)
+            except SourceError as ex:
+                if ex.delay:
+                    raise
+                failed += 1
+                self.held[key] = time.monotonic()+40
+                LOG.warning("Retry detail later: %s", ex)
                 continue
-            desc = detail.select_one('.popisdetail')
-            if desc is None:
-                logging.warning('Description unavailable: %s', ad_id)
-                continue
-            h = detail.select_one('h1')
-            location = ad.select_one('.inzeratylok')
-            parts = messages(h.get_text(' ', strip=True) if h else a.get_text(' ', strip=True),
-                             desc.get_text('\n', strip=True), price or 'Neuvedená', posted, found,
-                             link, location.get_text(' ', strip=True) if location else '')
-            state.data['pending'][ad_id] = {'parts': parts, 'next': 0, 'posted': posted.strftime('%d.%m.%Y')}
-            state.save()
-            deliver(session, state, ad_id)
-            time.sleep(1)
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
-    return success
+            checked += 1
+            if pair and (kind := matches(*pair)):
+                hits += 1
+                if self.delivery:
+                    body = message(card,*pair,kind,self.first[key])
+                    sent += self.delivery.deliver(key,body,lambda: clock().date() == today)
+                    if not self.delivery.done(key):
+                        deferred += 1
+                        self.held[key] = time.monotonic()+INTERVAL
+                        continue
+            self.cache[key] = card.signature,time.monotonic()
+        return dict(total=len(cards), checked=checked, hits=hits, sent=sent, failed=failed,
+                    pending=deferred + max(0,len(fresh)-checked))
 
 
 def main():
-    for key in ('TELEGRAM_TOKEN', 'CHAT_ID', 'GH_TOKEN', 'GITHUB_REPOSITORY'):
-        if not os.environ.get(key):
-            raise RuntimeError('Missing configuration: ' + key)
-    state = State()
-    session = requests.Session()
-    session.headers.update({'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'sk-SK,sk;q=0.9'})
-    deadline = time.monotonic() + RUNTIME
-    logging.info('Started; %s queries; duration 235 minutes', len(WORDS))
-    while time.monotonic() < deadline:
-        for ad_id in list(state.data['pending']):
-            if time.monotonic() >= deadline:
-                break
-            deliver(session, state, ad_id)
-        ok = scan(session, state, deadline)
-        pause = random.uniform(30, 40) if ok else 300
-        time.sleep(min(pause, max(0, deadline - time.monotonic())))
-    state.save()
-    logging.info('Finished')
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--probe", action="store_true")
+    mode.add_argument("--live", action="store_true")
+    parser.add_argument("--cycles",type=int,default=0)
+    args = parser.parse_args()
+    limit = args.cycles or (2 if args.probe else 0)
+    if limit < 0:
+        parser.error("cycles must be positive")
+    start = now()
+    deadline = time.monotonic() + duration(start)
+    scanner = Scanner(Source())
+    previous = None
+    good = failures = read = 0
+    LOG.info("Starting %s. Target interval %ds. Local time %s", "live" if args.live else "probe", INTERVAL, start.strftime("%H:%M:%S"))
+    while time.monotonic() < deadline or (limit and not good):
+        tick = time.monotonic()
+        try:
+            if args.live and scanner.delivery is None:
+                scanner.delivery = Delivery.from_env()
+            result = scanner.scan()
+            good += 1
+            read += result["checked"]
+            elapsed = time.monotonic() - tick
+            span = f"{tick-previous:.2f}" if previous else "-"
+            if good <= 3 or good%20 == 0 or result["hits"] or result["failed"] or failures:
+                LOG.info("Round %d start-gap=%ss work=%.2fs %s", good, span, elapsed, result)
+            previous = tick
+            failures = 0
+            if limit and good >= limit:
+                if args.probe and result["total"] and not read:
+                    raise RuntimeError("no details were readable")
+                return
+            delay = max(1, INTERVAL-elapsed)
+        except (StorageFailure,SourceError) as error:
+            failures += 1
+            if isinstance(error,StorageFailure):
+                scanner.delivery = None
+            delay = max(getattr(error,"delay",0),min(300,INTERVAL*2**min(4, failures-1)))
+            LOG.warning("Paused: %s. Retry in %ds",error,delay)
+            if args.probe or (limit and failures >= 3):
+                raise
+        time.sleep(max(0,min(delay,deadline-time.monotonic())))
+    LOG.info("Stopped after %d successful rounds",good)
+    if not good:
+        raise RuntimeError("no successful round")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s",datefmt="%H:%M:%S")
     try:
         main()
-    except Exception:
-        # Exception strings from HTTP libraries may contain authentication URLs.
-        logging.error('Stopped due to configuration or persistence failure')
+    except Exception as exc:
+        # Never log HTTP exceptions with credential-bearing URLs.
+        LOG.error("Stopped (%s)",type(exc).__name__)
         raise SystemExit(1) from None
